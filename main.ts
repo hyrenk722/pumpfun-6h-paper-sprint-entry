@@ -92,7 +92,8 @@ const inflight = new Map<string, { mint: string; side: 'buy' | 'sell'; half: boo
 
 function priceUpBy(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, bps: number): boolean {
   // price(a) > price(b) * (1 + bps/10000)
-  return aQ * bT * (BPS + BigInt(bps)) > bQ * aT * BPS;
+  // aQ/aT > (bQ/bT)(BPS+bps)/BPS  <=>  aQ*bT*BPS > bQ*aT*(BPS+bps)
+  return aQ * bT * BPS > bQ * aT * (BPS + BigInt(bps));
 }
 
 function priceDownBy(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, bps: number): boolean {
@@ -102,12 +103,14 @@ function priceDownBy(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, bps: number
 
 function priceAtLeast(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, num: bigint, den: bigint): boolean {
   // price(a) >= price(b) * num/den
-  return aQ * bT * num >= bQ * aT * den;
+  // aQ/aT >= (bQ/bT)(num/den)  <=>  aQ*bT*den >= bQ*aT*num
+  return aQ * bT * den >= bQ * aT * num;
 }
 
 function priceAtMost(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, num: bigint, den: bigint): boolean {
   // price(a) <= price(b) * num/den
-  return aQ * bT * num <= bQ * aT * den;
+  // aQ/aT <= (bQ/bT)(num/den)  <=>  aQ*bT*den <= bQ*aT*num
+  return aQ * bT * den <= bQ * aT * num;
 }
 
 function priceAbove(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint): boolean {
