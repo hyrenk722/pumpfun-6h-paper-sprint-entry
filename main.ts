@@ -1,4 +1,4 @@
-// Pump.fun 6h Paper Sprint — grinder bot (v1).
+// Pump.fun 6h Paper Sprint — grinder bot (v2).
 //
 // Idea, measured on the dev window (src-calib 24h, 128k events, 1222 mints):
 // most coins spike at launch and die, but the few that keep grinding up over
@@ -8,8 +8,12 @@
 // the last 20 trades). One small entry per coin (0.03 SOL), at most 5 open.
 // Exits: sell half at +100%, trailing stop 20% below the peak, hard stop
 // -30% from entry. No clock, no randomness, no env: every decision is a
-// pure function of the hello + batches seen so far, so two runs agree byte
-// for byte.
+// pure function of the hello message and the batches seen so far, so two runs
+// produce byte-identical action logs.
+//
+// Structure: pure validators/checkers (price math + entry/exit rules) are
+// separate from the batch orchestration in onBatch, which only folds fills
+// and events into state and turns checker verdicts into orders.
 //
 // hello / batch / orders / slot are the protocol words; the strategy only
 // ever buys spot with cash on hand and sells tokens it holds.
@@ -34,6 +38,8 @@ const MAX_BUYS_PER_BATCH = 3;
 
 const BPS = 10_000n;
 
+// ---------------------------------------------------------------- types
+
 interface TradePoint {
   q: bigint; // virtual quote reserves after the trade
   t: bigint; // virtual token reserves after the trade
@@ -56,10 +62,68 @@ interface Held {
   tp1Done: boolean;
 }
 
+type ExitVerdict = 'hold' | 'take-half' | 'sell-all';
+
+// ---------------------------------------------------------------- state
+
 const coins = new Map<string, Coin>();
 const held = new Map<string, Held>();
 // client_id -> { mint, side, half } for orders still awaiting a fill
 const inflight = new Map<string, { mint: string; side: 'buy' | 'sell'; half: boolean }>();
+
+// ---------------------------------------------------------------- pure price math (bigint, exact)
+
+function priceUpBy(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, bps: number): boolean {
+  // price(a) > price(b) * (1 + bps/10000)
+  return aQ * bT * (BPS + BigInt(bps)) > bQ * aT * BPS;
+}
+
+function priceDownBy(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, bps: number): boolean {
+  // price(a) < price(b) * (1 - bps/10000)
+  return aQ * bT * BPS < bQ * aT * (BPS - BigInt(bps));
+}
+
+function priceAtLeast(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, num: bigint, den: bigint): boolean {
+  // price(a) >= price(b) * num/den
+  return aQ * bT * num >= bQ * aT * den;
+}
+
+function priceAbove(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint): boolean {
+  // price(a) > price(b)
+  return aQ * bT > bQ * aT;
+}
+
+// ---------------------------------------------------------------- pure checkers
+
+/** Entry rule, checked only on a coin that traded this batch. */
+function checkEntry(c: Coin): boolean {
+  if (c.createQ === null || c.createT === null) return false;
+  if (c.hist.length < MIN_TRADES) return false;
+  const last = c.hist[c.hist.length - 1]!;
+  const old = c.hist[c.hist.length - 1 - RISE_WIN]!;
+  if (!priceAtLeast(last.q, last.t, c.createQ, c.createT, ENTRY_X_NUM, ENTRY_X_DEN)) return false;
+  if (!priceUpBy(last.q, last.t, old.q, old.t, RISE_BPS)) return false;
+  let buyVol = 0n;
+  for (let i = c.hist.length - BUYVOL_WIN; i < c.hist.length; i++) {
+    const p = c.hist[i]!;
+    if (p.buy) buyVol += p.sol;
+  }
+  return buyVol >= MIN_BUY_SOL;
+}
+
+/** Exit rule for a held coin at its current price; also refreshes the peak. */
+function checkExit(h: Held, q: bigint, t: bigint): ExitVerdict {
+  if (priceAbove(q, t, h.peakQ, h.peakT)) {
+    h.peakQ = q;
+    h.peakT = t;
+  }
+  if (!h.tp1Done && priceUpBy(q, t, h.entryQ, h.entryT, TP1_BPS)) return 'take-half';
+  if (priceDownBy(q, t, h.peakQ, h.peakT, TRAIL_BPS)) return 'sell-all';
+  if (priceDownBy(q, t, h.entryQ, h.entryT, STOP_BPS)) return 'sell-all';
+  return 'hold';
+}
+
+// ---------------------------------------------------------------- helpers
 
 function coinFor(mint: string): Coin {
   let c = coins.get(mint);
@@ -70,20 +134,12 @@ function coinFor(mint: string): Coin {
   return c;
 }
 
-// price(a) > price(b) * (1 + bps/10000)  <=>  a.q*b.t*(10000+bps) > b.q*a.t*10000
-function priceUpBy(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, bps: number): boolean {
-  return aQ * bT * (BPS + BigInt(bps)) > bQ * aT * BPS;
+function inflightHas(mint: string, side: 'buy' | 'sell'): boolean {
+  for (const v of inflight.values()) if (v.mint === mint && v.side === side) return true;
+  return false;
 }
 
-// price(a) < price(b) * (1 - bps/10000)  <=>  a.q*b.t*10000 < b.q*a.t*(10000-bps)
-function priceDownBy(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, bps: number): boolean {
-  return aQ * bT * BPS < bQ * aT * (BPS - BigInt(bps));
-}
-
-// price(a) >= price(b) * num/den  <=>  a.q*b.t*num >= b.q*a.t*den
-function priceAtLeast(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, num: bigint, den: bigint): boolean {
-  return aQ * bT * num >= bQ * aT * den;
-}
+// ---------------------------------------------------------------- the bot
 
 await runBot({
   onBatch(state, batch) {
@@ -160,17 +216,13 @@ await runBot({
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
       if (pos === undefined || curve === undefined) continue;
-      if (inflightHasSell(mint)) continue;
+      if (inflightHas(mint, 'sell')) continue;
       const q = curve.virtual_quote_reserves;
       const t = curve.virtual_token_reserves;
       if (q <= 0n || t <= 0n) continue;
-      if (q * h.peakT > h.peakQ * t) {
-        // new peak (price rose): q/t > peakQ/peakT
-        h.peakQ = q;
-        h.peakT = t;
-      }
+      const verdict = checkExit(h, q, t);
       const tokens = pos.token_amount;
-      if (!h.tp1Done && priceUpBy(q, t, h.entryQ, h.entryT, TP1_BPS)) {
+      if (verdict === 'take-half') {
         const half = tokens / 2n;
         if (half > 0n) {
           const id = state.clientId();
@@ -178,10 +230,7 @@ await runBot({
           out.push({ side: 'sell', client_id: id, mint, token_amount: half, max_slippage_bps: SLIPPAGE_BPS });
           h.tp1Done = true;
         }
-      } else if (
-        priceDownBy(q, t, h.peakQ, h.peakT, TRAIL_BPS) ||
-        priceDownBy(q, t, h.entryQ, h.entryT, STOP_BPS)
-      ) {
+      } else if (verdict === 'sell-all') {
         const id = state.clientId();
         inflight.set(id, { mint, side: 'sell', half: false });
         out.push({ side: 'sell', client_id: id, mint, token_amount: tokens, max_slippage_bps: SLIPPAGE_BPS });
@@ -189,30 +238,16 @@ await runBot({
     }
 
     // 4. Entries: only coins that traded this batch can newly qualify.
-    //    A coin qualifies when it is up >=1.5x on create, still up >=15%
-    //    over its last 100 trades, and the last 20 trades carried >=1 SOL
-    //    of buys. One entry per coin, ever; at most MAX_BUYS_PER_BATCH
-    //    new buys per batch; never exceed the 5-position cap or the cash.
+    //    One entry per coin, ever; at most MAX_BUYS_PER_BATCH new buys per
+    //    batch; never exceed the 5-position cap or the cash on hand.
     let buys = 0;
     for (const mint of traded) {
       if (buys >= MAX_BUYS_PER_BATCH) break;
       if (state.committedPositionCount() >= state.hello.caps.max_open_positions) break;
       const c = coins.get(mint);
       if (c === undefined || c.entered || held.has(mint)) continue;
-      if (inflightHasBuy(mint)) continue;
-      if (c.createQ === null || c.createT === null) continue;
-      if (c.hist.length < MIN_TRADES) continue;
-      const last = c.hist[c.hist.length - 1]!;
-      const old = c.hist[c.hist.length - 1 - RISE_WIN]!;
-      if (!priceAtLeast(last.q, last.t, c.createQ, c.createT, ENTRY_X_NUM, ENTRY_X_DEN)) continue;
-      if (!priceUpBy(last.q, last.t, old.q, old.t, RISE_BPS)) continue;
-      let buyVol = 0n;
-      const start = c.hist.length - BUYVOL_WIN;
-      for (let i = start; i < c.hist.length; i++) {
-        const p = c.hist[i]!;
-        if (p.buy) buyVol += p.sol;
-      }
-      if (buyVol < MIN_BUY_SOL) continue;
+      if (inflightHas(mint, 'buy')) continue;
+      if (!checkEntry(c)) continue;
       const cap = state.maxBuyLamports(mint);
       const size = SIZE_SOL < cap ? SIZE_SOL : cap;
       if (size < 10_000_000n) continue; // below the round-trip minimum
@@ -227,13 +262,3 @@ await runBot({
     return out;
   },
 });
-
-function inflightHasBuy(mint: string): boolean {
-  for (const v of inflight.values()) if (v.mint === mint && v.side === 'buy') return true;
-  return false;
-}
-
-function inflightHasSell(mint: string): boolean {
-  for (const v of inflight.values()) if (v.mint === mint && v.side === 'sell') return true;
-  return false;
-}
