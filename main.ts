@@ -1,14 +1,18 @@
-// Pump.fun 6h Paper Sprint — early-momentum bot (v10).
+// Pump.fun 6h Paper Sprint — early-momentum bot (v11).
 //
-// v9.1 (same family, band 1.4–2.5x, >=14 buyers, size 0.02) graded
-// -0.0309 SOL on dev — 7.5x better than the grinder's -0.232, gross
-// edge positive (+0.055) but eaten by 0.086 of fees; its stress median
-// was deeply negative (first 12 copies all between -0.11 and -0.27).
-// v10 tightens the band to 1.5–2.2x, requires >=16 distinct buyers,
-// and raises size to 0.05 SOL so the fixed per-order tx fee dilutes
-// (curve fees are proportional, tx fees are not). A slot-batched,
-// latency-faithful offline sim of this exact rule set was the first
-// variant measured positive (+0.011 total, win 43%).
+// v9.1 (band 1.4–2.5x, >=14 buyers, size 0.02) graded -0.0309 SOL on
+// dev — 7.5x better than the grinder's -0.232, gross edge positive
+// (+0.055) but eaten by 0.086 of fees; its stress copies were
+// uniformly negative (16/16 between -0.07 and -0.27).
+// v10 (band 1.5–2.2x, >=16 buyers, size 0.05) graded -0.0371: win rate
+// rose to 37.7% but gross edge per unit FELL — the tighter filter
+// selected weaker continuation. Reverted.
+// v11 = v9.1 settings + two sim-verified refinements: (1) skip any
+// coin whose CREATOR has sold within the last 50 trades (creator dump
+// = distribution; sim: -0.054 -> -0.035 on identical rules), and
+// (2) time-stop shortened 300 -> 150 trades (sim: -> -0.026, the best
+// faithful-sim score of the family). Sim is a ranking tool only;
+// grade-local decides.
 //
 //
 // v1–v8 (grinder: enter after +15%/100 trades at >=1.5x create) all lost
@@ -38,21 +42,22 @@
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
 
 // ---- tunables (all in integer units; bps = 1/10000) ----
-const SIZE_SOL = 50_000_000n; // 0.05 SOL per entry
+const SIZE_SOL = 20_000_000n; // 0.02 SOL per entry
 const MIN_TRADE_IDX = 26; // earliest entry: coin's 26th trade
 const MAX_TRADE_IDX = 400; // latest entry: coin's 400th trade
-const MULT_LO_NUM = 3n; // price >= 1.5x create (3/2)
-const MULT_LO_DEN = 2n;
-const MULT_HI_NUM = 11n; // price <= 2.2x create (11/5)
-const MULT_HI_DEN = 5n;
+const MULT_LO_NUM = 7n; // price >= 1.4x create (7/5)
+const MULT_LO_DEN = 5n;
+const MULT_HI_NUM = 5n; // price <= 2.5x create (5/2)
+const MULT_HI_DEN = 2n;
 const FLOW_WIN = 20; // flow window (trades)
-const MIN_DISTINCT_BUYERS = 16; // distinct buyers among last FLOW_WIN trades
+const HIST_KEEP = 50; // trades kept per coin (creator-dump lookback)
+const MIN_DISTINCT_BUYERS = 14; // distinct buyers among last FLOW_WIN trades
 const MIN_BUY_VOL = 400_000_000n; // >=0.4 SOL of buys in last FLOW_WIN trades
 const PEAK_DD_BPS = 800; // price within 8% of running peak
 const TP1_BPS = 5000; // +50% -> sell half
 const TRAIL_BPS = 1500; // -15% from peak -> sell all
 const STOP_BPS = 2000; // -20% from entry -> sell all
-const TIME_STOP_TRADES = 300; // exit after 300 further trades of the coin
+const TIME_STOP_TRADES = 150; // exit after 150 further trades of the coin
 const SLIPPAGE_BPS = 500; // buys: reject a fill that moved >5%
 const SELL_SLIPPAGE_BPS = 3000; // sells: fill even in a crash, never strand a position
 const MAX_BUYS_PER_BATCH = 3;
@@ -72,8 +77,9 @@ interface TradePoint {
 interface Coin {
   createQ: bigint | null;
   createT: bigint | null;
+  creator: string | null;
   trades: number; // trades seen so far
-  recent: TradePoint[]; // last FLOW_WIN trades
+  recent: TradePoint[]; // last HIST_KEEP trades
   peakQ: bigint; // reserves at the highest price seen so far
   peakT: bigint;
   lastQ: bigint; // reserves after the latest trade
@@ -139,9 +145,17 @@ function checkEntry(c: Coin): boolean {
   if (!priceAtLeast(c.lastQ, c.lastT, c.createQ, c.createT, MULT_LO_NUM, MULT_LO_DEN)) return false;
   if (!priceAtMost(c.lastQ, c.lastT, c.createQ, c.createT, MULT_HI_NUM, MULT_HI_DEN)) return false;
   if (priceDownBy(c.lastQ, c.lastT, c.peakQ, c.peakT, PEAK_DD_BPS)) return false;
+  // Creator-dump filter: the coin's creator selling within the kept
+  // history means distribution, not accumulation — never enter.
+  if (c.creator !== null) {
+    for (const p of c.recent) {
+      if (!p.buy && p.user === c.creator) return false;
+    }
+  }
   const buyers = new Set<string>();
   let buyVol = 0n;
-  for (const p of c.recent) {
+  for (let i = c.recent.length - FLOW_WIN; i < c.recent.length; i++) {
+    const p = c.recent[i]!;
     if (p.buy) {
       buyers.add(p.user);
       buyVol += p.sol;
@@ -172,6 +186,7 @@ function coinFor(mint: string): Coin {
     c = {
       createQ: null,
       createT: null,
+      creator: null,
       trades: 0,
       recent: [],
       peakQ: 0n,
@@ -244,13 +259,14 @@ await runBot({
         const c = coinFor(e.mint);
         c.createQ = BigInt(e.virtual_quote_reserves);
         c.createT = BigInt(e.virtual_token_reserves);
+        c.creator = e.creator;
       } else if (e.event === 'TradeEvent') {
         const c = coinFor(e.mint);
         const q = BigInt(e.virtual_quote_reserves);
         const t = BigInt(e.virtual_token_reserves);
         c.trades++;
         c.recent.push({ q, t, buy: e.is_buy, sol: BigInt(e.sol_amount), user: e.user });
-        if (c.recent.length > FLOW_WIN) c.recent.shift();
+        if (c.recent.length > HIST_KEEP) c.recent.shift();
         c.lastQ = q;
         c.lastT = t;
         if (c.peakT === 1n && c.peakQ === 0n) {
