@@ -1,4 +1,4 @@
-// Pump.fun 6h Paper Sprint — early-momentum bot (v11).
+// Pump.fun 6h Paper Sprint — early-momentum bot (v12).
 //
 // v9.1 (band 1.4–2.5x, >=14 buyers, size 0.02) graded -0.0309 SOL on
 // dev — 7.5x better than the grinder's -0.232, gross edge positive
@@ -12,7 +12,10 @@
 // = distribution; sim: -0.054 -> -0.035 on identical rules), and
 // (2) time-stop shortened 300 -> 150 trades (sim: -> -0.026, the best
 // faithful-sim score of the family). Sim is a ranking tool only;
-// grade-local decides.
+// grade-local decides. v11 graded -0.00103 SOL on dev (86 RT, win
+// 32.6%, DD 1.1%) — statistical breakeven, best of the whole session.
+// v12: take-half raised +50% -> +60% (the one micro-variant that
+// clearly improved the faithful sim: -0.026 -> -0.012).
 //
 //
 // v1–v8 (grinder: enter after +15%/100 trades at >=1.5x create) all lost
@@ -54,7 +57,7 @@ const HIST_KEEP = 50; // trades kept per coin (creator-dump lookback)
 const MIN_DISTINCT_BUYERS = 14; // distinct buyers among last FLOW_WIN trades
 const MIN_BUY_VOL = 400_000_000n; // >=0.4 SOL of buys in last FLOW_WIN trades
 const PEAK_DD_BPS = 800; // price within 8% of running peak
-const TP1_BPS = 5000; // +50% -> sell half
+const TP1_BPS = 6000; // +60% -> sell half (v12: raised from +50%; faithful sim -0.027 -> -0.012)
 const TRAIL_BPS = 1500; // -15% from peak -> sell all
 const STOP_BPS = 2000; // -20% from entry -> sell all
 const TIME_STOP_TRADES = 150; // exit after 150 further trades of the coin
