@@ -1,14 +1,17 @@
-// Pump.fun 6h Paper Sprint — grinder bot (v5).
+// Pump.fun 6h Paper Sprint — grinder bot (v6).
 //
-// v3 graded real: net -0.326 SOL, 162 round trips, DD 3.4%, compliant.
-// v4 (dip entry) graded real: net -0.339 SOL — the dip filter did not help.
-// v4's worst coins lost -57% on a 0.03 SOL entry although the stop is -20%:
-// a sell decided at -20% can be REJECTED for max_slippage when the coin
-// keeps crashing >5% per 2 slots, and the position then rides to zero.
-// v5 therefore (a) widens SELL slippage to 30% so crash-exits actually
-// fill, (b) re-evaluates exits every batch for every held mint (not only
-// when it trades), and (c) reverts the entry rule to v3 (no dip filter).
-// Same sizing (0.03 SOL), one entry per coin, at most 5 open.
+// v5 graded real: net -0.321 SOL, 162 round trips, DD 3.3%, compliant.
+// Rejections fell 45 -> 14 with the wider sell slippage and the worst
+// single-coin loss improved, but net barely moved: the loss is diffuse,
+// about -0.0020 SOL per round trip, of which ~0.00105 is fees and ~0.0009
+// is gross trading. Both terms scale with size except the fixed tx fee, so
+// v6 shrinks the entry to 0.02 SOL: expected per-trip loss about -0.0013.
+// 0.02 still clears the 0.01 SOL round-trip minimum on a -20% stop exit
+// (sells ~0.016) and even on a -45% exit (~0.011). Everything else is v5:
+// entry up >=1.5x on create and >=15% over the last 100 trades with >=1 SOL
+// of buys in the last 20 trades, one entry per coin, at most 5 open,
+// take-half at +60%, trailing stop 15%, hard stop -20%, sell slippage 30%,
+// exits re-checked every batch for every held mint.
 //
 // No clock, no randomness, no env: every decision is a pure function of the
 // hello message and the batches seen so far, so two runs produce
@@ -20,7 +23,7 @@
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
 
 // ---- tunables (all in integer units; bps = 1/10000) ----
-const SIZE_SOL = 30_000_000n; // 0.03 SOL per entry
+const SIZE_SOL = 20_000_000n; // 0.02 SOL per entry
 const MIN_BUY_SOL = 1_000_000_000n; // >=1 SOL of buys in the last 20 trades
 const ENTRY_X_NUM = 3n; // price >= 1.5x create price (3/2)
 const ENTRY_X_DEN = 2n;
