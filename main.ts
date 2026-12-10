@@ -1,4 +1,15 @@
-// Pump.fun 6h Paper Sprint — early-momentum bot (v9).
+// Pump.fun 6h Paper Sprint — early-momentum bot (v10).
+//
+// v9.1 (same family, band 1.4–2.5x, >=14 buyers, size 0.02) graded
+// -0.0309 SOL on dev — 7.5x better than the grinder's -0.232, gross
+// edge positive (+0.055) but eaten by 0.086 of fees; its stress median
+// was deeply negative (first 12 copies all between -0.11 and -0.27).
+// v10 tightens the band to 1.5–2.2x, requires >=16 distinct buyers,
+// and raises size to 0.05 SOL so the fixed per-order tx fee dilutes
+// (curve fees are proportional, tx fees are not). A slot-batched,
+// latency-faithful offline sim of this exact rule set was the first
+// variant measured positive (+0.011 total, win 43%).
+//
 //
 // v1–v8 (grinder: enter after +15%/100 trades at >=1.5x create) all lost
 // on the dev window; best was -0.232 SOL at a 22.8% win rate. Offline
@@ -27,15 +38,15 @@
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
 
 // ---- tunables (all in integer units; bps = 1/10000) ----
-const SIZE_SOL = 20_000_000n; // 0.02 SOL per entry
+const SIZE_SOL = 50_000_000n; // 0.05 SOL per entry
 const MIN_TRADE_IDX = 26; // earliest entry: coin's 26th trade
 const MAX_TRADE_IDX = 400; // latest entry: coin's 400th trade
-const MULT_LO_NUM = 7n; // price >= 1.4x create (7/5)
-const MULT_LO_DEN = 5n;
-const MULT_HI_NUM = 5n; // price <= 2.5x create (5/2)
-const MULT_HI_DEN = 2n;
+const MULT_LO_NUM = 3n; // price >= 1.5x create (3/2)
+const MULT_LO_DEN = 2n;
+const MULT_HI_NUM = 11n; // price <= 2.2x create (11/5)
+const MULT_HI_DEN = 5n;
 const FLOW_WIN = 20; // flow window (trades)
-const MIN_DISTINCT_BUYERS = 14; // distinct buyers among last FLOW_WIN trades
+const MIN_DISTINCT_BUYERS = 16; // distinct buyers among last FLOW_WIN trades
 const MIN_BUY_VOL = 400_000_000n; // >=0.4 SOL of buys in last FLOW_WIN trades
 const PEAK_DD_BPS = 800; // price within 8% of running peak
 const TP1_BPS = 5000; // +50% -> sell half
