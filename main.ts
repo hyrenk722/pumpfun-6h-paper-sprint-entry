@@ -1,12 +1,13 @@
-// Pump.fun 6h Paper Sprint — grinder bot (v4).
+// Pump.fun 6h Paper Sprint — grinder bot (v5).
 //
 // v3 graded real: net -0.326 SOL, 162 round trips, DD 3.4%, compliant.
-// Tighter exits helped (v1: -0.392), but per-trade EV is still slightly
-// negative. The remaining leak is entry price: fills land 2 slots after the
-// decision, so chasing an up-tick buys the top of the move. v4 keeps the
-// v3 exits and the same uptrend filter, but only enters on a small pullback
-// inside the uptrend: the last price must sit >=2% below the high of the
-// last 5 trades (and within 10% of it, so a real dump does not qualify).
+// v4 (dip entry) graded real: net -0.339 SOL — the dip filter did not help.
+// v4's worst coins lost -57% on a 0.03 SOL entry although the stop is -20%:
+// a sell decided at -20% can be REJECTED for max_slippage when the coin
+// keeps crashing >5% per 2 slots, and the position then rides to zero.
+// v5 therefore (a) widens SELL slippage to 30% so crash-exits actually
+// fill, (b) re-evaluates exits every batch for every held mint (not only
+// when it trades), and (c) reverts the entry rule to v3 (no dip filter).
 // Same sizing (0.03 SOL), one entry per coin, at most 5 open.
 //
 // No clock, no randomness, no env: every decision is a pure function of the
@@ -28,13 +29,11 @@ const RISE_BPS = 1500; // >= +15% over that window
 const HIST_KEEP = 120; // trades of history kept per coin
 const MIN_TRADES = 101; // need RISE_WIN + 1 trades before an entry
 const BUYVOL_WIN = 20; // buy-volume window (trades)
-const DIP_WIN = 5; // pullback measured against the high of the last 5 trades
-const DIP_MIN_BPS = 200; // last price >=2% below that high
-const DIP_MAX_BPS = 1000; // ...but within 10% of it
 const TP1_BPS = 6000; // +60% -> sell half
 const TRAIL_BPS = 1500; // -15% from peak -> sell all
 const STOP_BPS = 2000; // -20% from entry -> sell all
-const SLIPPAGE_BPS = 500;
+const SLIPPAGE_BPS = 500; // buys: reject a fill that moved >5%
+const SELL_SLIPPAGE_BPS = 3000; // sells: fill even in a crash, never strand a position
 const MAX_BUYS_PER_BATCH = 3;
 
 const BPS = 10_000n;
@@ -109,20 +108,7 @@ function checkEntry(c: Coin): boolean {
     const p = c.hist[i]!;
     if (p.buy) buyVol += p.sol;
   }
-  if (buyVol < MIN_BUY_SOL) return false;
-  // Pullback: last price 2-10% below the high of the last DIP_WIN trades.
-  let hiQ = last.q;
-  let hiT = last.t;
-  for (let i = c.hist.length - DIP_WIN; i < c.hist.length; i++) {
-    const p = c.hist[i]!;
-    if (priceAbove(p.q, p.t, hiQ, hiT)) {
-      hiQ = p.q;
-      hiT = p.t;
-    }
-  }
-  if (!priceDownBy(last.q, last.t, hiQ, hiT, DIP_MIN_BPS)) return false;
-  if (priceDownBy(last.q, last.t, hiQ, hiT, DIP_MAX_BPS)) return false;
-  return true;
+  return buyVol >= MIN_BUY_SOL;
 }
 
 /** Exit rule for a held coin at its current price; also refreshes the peak. */
@@ -222,9 +208,10 @@ await runBot({
       }
     }
 
-    // 3. Exits for held coins that moved this batch (their price only
-    //    changes when they trade, so only those can newly trip a stop).
-    for (const mint of traded) {
+    // 3. Exits for every held coin, every batch: a coin's price only
+    //    changes when it trades, but a mark can carry a move the batch's
+    //    own events did not, and a stranded sell must be retried promptly.
+    for (const mint of held.keys()) {
       const h = held.get(mint);
       if (h === undefined) continue;
       const pos = state.positions.get(mint);
@@ -241,13 +228,13 @@ await runBot({
         if (half > 0n) {
           const id = state.clientId();
           inflight.set(id, { mint, side: 'sell', half: true });
-          out.push({ side: 'sell', client_id: id, mint, token_amount: half, max_slippage_bps: SLIPPAGE_BPS });
+          out.push({ side: 'sell', client_id: id, mint, token_amount: half, max_slippage_bps: SELL_SLIPPAGE_BPS });
           h.tp1Done = true;
         }
       } else if (verdict === 'sell-all') {
         const id = state.clientId();
         inflight.set(id, { mint, side: 'sell', half: false });
-        out.push({ side: 'sell', client_id: id, mint, token_amount: tokens, max_slippage_bps: SLIPPAGE_BPS });
+        out.push({ side: 'sell', client_id: id, mint, token_amount: tokens, max_slippage_bps: SELL_SLIPPAGE_BPS });
       }
     }
 
