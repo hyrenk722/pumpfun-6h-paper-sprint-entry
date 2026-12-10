@@ -1,12 +1,13 @@
-// Pump.fun 6h Paper Sprint — grinder bot (v3).
+// Pump.fun 6h Paper Sprint — grinder bot (v4).
 //
-// v1 graded real: net -0.391 SOL, 144 round trips, DD 4.1%, compliant but
-// negative. Losses were diffuse (worst coin -0.017, best +0.022): the
-// per-trade EV is slightly negative, so v3 cuts losers faster and banks
-// winners sooner — trailing stop 20% -> 15%, hard stop -30% -> -20%,
-// take-half at +100% -> +60%. Entry rule unchanged (up >=1.5x on create,
-// still up >=15% over the last 100 trades, >=1 SOL of buys in the last 20
-// trades; one 0.03 SOL entry per coin, at most 5 open).
+// v3 graded real: net -0.326 SOL, 162 round trips, DD 3.4%, compliant.
+// Tighter exits helped (v1: -0.392), but per-trade EV is still slightly
+// negative. The remaining leak is entry price: fills land 2 slots after the
+// decision, so chasing an up-tick buys the top of the move. v4 keeps the
+// v3 exits and the same uptrend filter, but only enters on a small pullback
+// inside the uptrend: the last price must sit >=2% below the high of the
+// last 5 trades (and within 10% of it, so a real dump does not qualify).
+// Same sizing (0.03 SOL), one entry per coin, at most 5 open.
 //
 // No clock, no randomness, no env: every decision is a pure function of the
 // hello message and the batches seen so far, so two runs produce
@@ -27,6 +28,9 @@ const RISE_BPS = 1500; // >= +15% over that window
 const HIST_KEEP = 120; // trades of history kept per coin
 const MIN_TRADES = 101; // need RISE_WIN + 1 trades before an entry
 const BUYVOL_WIN = 20; // buy-volume window (trades)
+const DIP_WIN = 5; // pullback measured against the high of the last 5 trades
+const DIP_MIN_BPS = 200; // last price >=2% below that high
+const DIP_MAX_BPS = 1000; // ...but within 10% of it
 const TP1_BPS = 6000; // +60% -> sell half
 const TRAIL_BPS = 1500; // -15% from peak -> sell all
 const STOP_BPS = 2000; // -20% from entry -> sell all
@@ -105,7 +109,20 @@ function checkEntry(c: Coin): boolean {
     const p = c.hist[i]!;
     if (p.buy) buyVol += p.sol;
   }
-  return buyVol >= MIN_BUY_SOL;
+  if (buyVol < MIN_BUY_SOL) return false;
+  // Pullback: last price 2-10% below the high of the last DIP_WIN trades.
+  let hiQ = last.q;
+  let hiT = last.t;
+  for (let i = c.hist.length - DIP_WIN; i < c.hist.length; i++) {
+    const p = c.hist[i]!;
+    if (priceAbove(p.q, p.t, hiQ, hiT)) {
+      hiQ = p.q;
+      hiT = p.t;
+    }
+  }
+  if (!priceDownBy(last.q, last.t, hiQ, hiT, DIP_MIN_BPS)) return false;
+  if (priceDownBy(last.q, last.t, hiQ, hiT, DIP_MAX_BPS)) return false;
+  return true;
 }
 
 /** Exit rule for a held coin at its current price; also refreshes the peak. */
