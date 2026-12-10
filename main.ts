@@ -1,19 +1,16 @@
-// Pump.fun 6h Paper Sprint — grinder bot (v2).
+// Pump.fun 6h Paper Sprint — grinder bot (v3).
 //
-// Idea, measured on the dev window (src-calib 24h, 128k events, 1222 mints):
-// most coins spike at launch and die, but the few that keep grinding up over
-// 100+ trades are the ones that run to completion (14.7x create price).
-// So: enter only coins that are ALREADY up >=1.5x on create AND still rising
-// >=15% over their last 100 trades with real buy flow (>=1 SOL of buys in
-// the last 20 trades). One small entry per coin (0.03 SOL), at most 5 open.
-// Exits: sell half at +100%, trailing stop 20% below the peak, hard stop
-// -30% from entry. No clock, no randomness, no env: every decision is a
-// pure function of the hello message and the batches seen so far, so two runs
-// produce byte-identical action logs.
+// v1 graded real: net -0.391 SOL, 144 round trips, DD 4.1%, compliant but
+// negative. Losses were diffuse (worst coin -0.017, best +0.022): the
+// per-trade EV is slightly negative, so v3 cuts losers faster and banks
+// winners sooner — trailing stop 20% -> 15%, hard stop -30% -> -20%,
+// take-half at +100% -> +60%. Entry rule unchanged (up >=1.5x on create,
+// still up >=15% over the last 100 trades, >=1 SOL of buys in the last 20
+// trades; one 0.03 SOL entry per coin, at most 5 open).
 //
-// Structure: pure validators/checkers (price math + entry/exit rules) are
-// separate from the batch orchestration in onBatch, which only folds fills
-// and events into state and turns checker verdicts into orders.
+// No clock, no randomness, no env: every decision is a pure function of the
+// hello message and the batches seen so far, so two runs produce
+// byte-identical action logs.
 //
 // hello / batch / orders / slot are the protocol words; the strategy only
 // ever buys spot with cash on hand and sells tokens it holds.
@@ -30,9 +27,9 @@ const RISE_BPS = 1500; // >= +15% over that window
 const HIST_KEEP = 120; // trades of history kept per coin
 const MIN_TRADES = 101; // need RISE_WIN + 1 trades before an entry
 const BUYVOL_WIN = 20; // buy-volume window (trades)
-const TP1_BPS = 10_000; // +100% -> sell half
-const TRAIL_BPS = 2000; // -20% from peak -> sell all
-const STOP_BPS = 3000; // -30% from entry -> sell all
+const TP1_BPS = 6000; // +60% -> sell half
+const TRAIL_BPS = 1500; // -15% from peak -> sell all
+const STOP_BPS = 2000; // -20% from entry -> sell all
 const SLIPPAGE_BPS = 500;
 const MAX_BUYS_PER_BATCH = 3;
 
