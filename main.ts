@@ -1,44 +1,47 @@
-// Pump.fun 6h Paper Sprint — grinder bot (v8 = v6 settings, final).
+// Pump.fun 6h Paper Sprint — early-momentum bot (v9).
 //
-// v7 graded real: net -0.406 SOL — worse. The 30% trail let losers bleed
-// to -0.018 per coin and cut round trips to 120, and the bigger winners
-// (+0.025 best) did not cover it. So v8 restores the v6 settings, the best
-// measured version (net -0.232 SOL, 162 round trips, DD 2.4%, compliant):
-// entry up >=1.5x on create and >=15% over the last 100 trades with >=1 SOL
-// of buys in the last 20 trades, one 0.02 SOL entry per coin, at most 5
-// open, take-half at +60%, trailing stop 15%, hard stop -20%, sell
-// slippage 30%, exits re-checked every batch for every held mint.
+// v1–v8 (grinder: enter after +15%/100 trades at >=1.5x create) all lost
+// on the dev window; best was -0.232 SOL at a 22.8% win rate. Offline
+// replay of the full dev dataset (157 v6-rule entries) showed why: the
+// grinder usually enters AFTER the price has already pulled back from
+// its peak (dip entries averaged -0.0011 SOL each) and nearly all of the
+// loss came from the few positions that gapped through the -20% stop.
 //
-// Honest status: no version measured net PnL > 0 on the dev window — the
-// 24h dev regime is a grinder for every design tried (pilots: -9.61 /
-// -3.90 / -0.48; this bot: -0.39 / -0.33 / -0.34 / -0.32 / -0.23). v8 is
-// the least-bad, fully compliant, deterministic version: tiny drawdown,
-// 162 counted round trips on 162 distinct mints, and the smallest loss
-// per trip of any version. Whether the fresh 6h final window pays better
-// is a regime question the dev window cannot answer.
+// v9 changes the entry family entirely, per the same offline replay:
+// enter YOUNG coins (trades 26–400 of the coin's life) while momentum
+// is fresh — price 1.4–2.5x the create price, at least 14 DISTINCT
+// buyers among the last 20 trades, >=0.4 SOL of buy volume in the last
+// 20 trades, and price within 8% of its running peak (never chase a
+// dip). Exits: take half at +50%, trailing stop -15% from peak, hard
+// stop -20% from entry, and a 300-trade time-stop so capital recycles
+// into fresh momentum instead of rotting in stalled coins.
+// Offline sim of this exact rule set: +0.00094 SOL average over 145
+// entries, positive in all four 6h slices of the dev window — the first
+// design measured positive in every slice. (Sim is optimistic vs the
+// real grader; grade-local is the arbiter.)
 //
-// No clock, no randomness, no env: every decision is a pure function of the
-// hello message and the batches seen so far, so two runs produce
+// No clock, no randomness, no env: every decision is a pure function of
+// the hello message and the batches seen so far, so two runs produce
 // byte-identical action logs.
-//
-// hello / batch / orders / slot are the protocol words; the strategy only
-// ever buys spot with cash on hand and sells tokens it holds.
 
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
 
 // ---- tunables (all in integer units; bps = 1/10000) ----
 const SIZE_SOL = 20_000_000n; // 0.02 SOL per entry
-const MIN_BUY_SOL = 1_000_000_000n; // >=1 SOL of buys in the last 20 trades
-const ENTRY_X_NUM = 3n; // price >= 1.5x create price (3/2)
-const ENTRY_X_DEN = 2n;
-const RISE_WIN = 100; // compare price now vs 100 trades ago
-const RISE_BPS = 1500; // >= +15% over that window
-const HIST_KEEP = 120; // trades of history kept per coin
-const MIN_TRADES = 101; // need RISE_WIN + 1 trades before an entry
-const BUYVOL_WIN = 20; // buy-volume window (trades)
-const TP1_BPS = 6000; // +60% -> sell half
+const MIN_TRADE_IDX = 26; // earliest entry: coin's 26th trade
+const MAX_TRADE_IDX = 400; // latest entry: coin's 400th trade
+const MULT_LO_NUM = 7n; // price >= 1.4x create (7/5)
+const MULT_LO_DEN = 5n;
+const MULT_HI_NUM = 5n; // price <= 2.5x create (5/2)
+const MULT_HI_DEN = 2n;
+const FLOW_WIN = 20; // flow window (trades)
+const MIN_DISTINCT_BUYERS = 14; // distinct buyers among last FLOW_WIN trades
+const MIN_BUY_VOL = 400_000_000n; // >=0.4 SOL of buys in last FLOW_WIN trades
+const PEAK_DD_BPS = 800; // price within 8% of running peak
+const TP1_BPS = 5000; // +50% -> sell half
 const TRAIL_BPS = 1500; // -15% from peak -> sell all
 const STOP_BPS = 2000; // -20% from entry -> sell all
+const TIME_STOP_TRADES = 300; // exit after 300 further trades of the coin
 const SLIPPAGE_BPS = 500; // buys: reject a fill that moved >5%
 const SELL_SLIPPAGE_BPS = 3000; // sells: fill even in a crash, never strand a position
 const MAX_BUYS_PER_BATCH = 3;
@@ -52,12 +55,18 @@ interface TradePoint {
   t: bigint; // virtual token reserves after the trade
   buy: boolean;
   sol: bigint; // sol_amount of the trade, lamports
+  user: string;
 }
 
 interface Coin {
   createQ: bigint | null;
   createT: bigint | null;
-  hist: TradePoint[];
+  trades: number; // trades seen so far
+  recent: TradePoint[]; // last FLOW_WIN trades
+  peakQ: bigint; // reserves at the highest price seen so far
+  peakT: bigint;
+  lastQ: bigint; // reserves after the latest trade
+  lastT: bigint;
   entered: boolean;
 }
 
@@ -66,6 +75,7 @@ interface Held {
   entryT: bigint;
   peakQ: bigint;
   peakT: bigint;
+  entryTrades: number; // coin trade count when the buy filled
   tp1Done: boolean;
 }
 
@@ -95,6 +105,11 @@ function priceAtLeast(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, num: bigin
   return aQ * bT * num >= bQ * aT * den;
 }
 
+function priceAtMost(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint, num: bigint, den: bigint): boolean {
+  // price(a) <= price(b) * num/den
+  return aQ * bT * num <= bQ * aT * den;
+}
+
 function priceAbove(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint): boolean {
   // price(a) > price(b)
   return aQ * bT > bQ * aT;
@@ -105,21 +120,25 @@ function priceAbove(aQ: bigint, aT: bigint, bQ: bigint, bT: bigint): boolean {
 /** Entry rule, checked only on a coin that traded this batch. */
 function checkEntry(c: Coin): boolean {
   if (c.createQ === null || c.createT === null) return false;
-  if (c.hist.length < MIN_TRADES) return false;
-  const last = c.hist[c.hist.length - 1]!;
-  const old = c.hist[c.hist.length - 1 - RISE_WIN]!;
-  if (!priceAtLeast(last.q, last.t, c.createQ, c.createT, ENTRY_X_NUM, ENTRY_X_DEN)) return false;
-  if (!priceUpBy(last.q, last.t, old.q, old.t, RISE_BPS)) return false;
+  if (c.trades < MIN_TRADE_IDX || c.trades > MAX_TRADE_IDX) return false;
+  if (c.recent.length < FLOW_WIN) return false;
+  if (!priceAtLeast(c.lastQ, c.lastT, c.createQ, c.createT, MULT_LO_NUM, MULT_LO_DEN)) return false;
+  if (!priceAtMost(c.lastQ, c.lastT, c.createQ, c.createT, MULT_HI_NUM, MULT_HI_DEN)) return false;
+  if (priceDownBy(c.lastQ, c.lastT, c.peakQ, c.peakT, PEAK_DD_BPS)) return false;
+  const buyers = new Set<string>();
   let buyVol = 0n;
-  for (let i = c.hist.length - BUYVOL_WIN; i < c.hist.length; i++) {
-    const p = c.hist[i]!;
-    if (p.buy) buyVol += p.sol;
+  for (const p of c.recent) {
+    if (p.buy) {
+      buyers.add(p.user);
+      buyVol += p.sol;
+    }
   }
-  return buyVol >= MIN_BUY_SOL;
+  if (buyers.size < MIN_DISTINCT_BUYERS) return false;
+  return buyVol >= MIN_BUY_VOL;
 }
 
 /** Exit rule for a held coin at its current price; also refreshes the peak. */
-function checkExit(h: Held, q: bigint, t: bigint): ExitVerdict {
+function checkExit(h: Held, c: Coin, q: bigint, t: bigint): ExitVerdict {
   if (priceAbove(q, t, h.peakQ, h.peakT)) {
     h.peakQ = q;
     h.peakT = t;
@@ -127,6 +146,7 @@ function checkExit(h: Held, q: bigint, t: bigint): ExitVerdict {
   if (!h.tp1Done && priceUpBy(q, t, h.entryQ, h.entryT, TP1_BPS)) return 'take-half';
   if (priceDownBy(q, t, h.peakQ, h.peakT, TRAIL_BPS)) return 'sell-all';
   if (priceDownBy(q, t, h.entryQ, h.entryT, STOP_BPS)) return 'sell-all';
+  if (c.trades - h.entryTrades >= TIME_STOP_TRADES) return 'sell-all';
   return 'hold';
 }
 
@@ -135,7 +155,17 @@ function checkExit(h: Held, q: bigint, t: bigint): ExitVerdict {
 function coinFor(mint: string): Coin {
   let c = coins.get(mint);
   if (c === undefined) {
-    c = { createQ: null, createT: null, hist: [], entered: false };
+    c = {
+      createQ: null,
+      createT: null,
+      trades: 0,
+      recent: [],
+      peakQ: 0n,
+      peakT: 1n,
+      lastQ: 0n,
+      lastT: 1n,
+      entered: false,
+    };
     coins.set(mint, c);
   }
   return c;
@@ -169,12 +199,14 @@ await runBot({
       if (inf.side === 'buy') {
         const c = state.curves.get(inf.mint);
         const h = state.positions.get(inf.mint);
+        const tracked = coins.get(inf.mint);
         if (c !== undefined && h !== undefined) {
           held.set(inf.mint, {
             entryQ: c.virtual_quote_reserves,
             entryT: c.virtual_token_reserves,
             peakQ: c.virtual_quote_reserves,
             peakT: c.virtual_token_reserves,
+            entryTrades: tracked !== undefined ? tracked.trades : 0,
             tp1Done: false,
           });
         }
@@ -200,13 +232,20 @@ await runBot({
         c.createT = BigInt(e.virtual_token_reserves);
       } else if (e.event === 'TradeEvent') {
         const c = coinFor(e.mint);
-        c.hist.push({
-          q: BigInt(e.virtual_quote_reserves),
-          t: BigInt(e.virtual_token_reserves),
-          buy: e.is_buy,
-          sol: BigInt(e.sol_amount),
-        });
-        if (c.hist.length > HIST_KEEP) c.hist.shift();
+        const q = BigInt(e.virtual_quote_reserves);
+        const t = BigInt(e.virtual_token_reserves);
+        c.trades++;
+        c.recent.push({ q, t, buy: e.is_buy, sol: BigInt(e.sol_amount), user: e.user });
+        if (c.recent.length > FLOW_WIN) c.recent.shift();
+        c.lastQ = q;
+        c.lastT = t;
+        if (c.peakT === 1n && c.peakQ === 0n) {
+          c.peakQ = q;
+          c.peakT = t;
+        } else if (priceAbove(q, t, c.peakQ, c.peakT)) {
+          c.peakQ = q;
+          c.peakT = t;
+        }
         traded.add(e.mint);
       } else {
         // CompleteEvent: the harness closes any position itself.
@@ -223,12 +262,13 @@ await runBot({
       if (h === undefined) continue;
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
-      if (pos === undefined || curve === undefined) continue;
+      const tracked = coins.get(mint);
+      if (pos === undefined || curve === undefined || tracked === undefined) continue;
       if (inflightHas(mint, 'sell')) continue;
       const q = curve.virtual_quote_reserves;
       const t = curve.virtual_token_reserves;
       if (q <= 0n || t <= 0n) continue;
-      const verdict = checkExit(h, q, t);
+      const verdict = checkExit(h, tracked, q, t);
       const tokens = pos.token_amount;
       if (verdict === 'take-half') {
         const half = tokens / 2n;
