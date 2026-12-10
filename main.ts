@@ -1,19 +1,21 @@
-// Pump.fun 6h Paper Sprint — grinder bot (v7).
+// Pump.fun 6h Paper Sprint — grinder bot (v8 = v6 settings, final).
 //
-// v6 graded real: net -0.232 SOL, 162 round trips, DD 2.4%, compliant.
-// Shrinking size helped exactly as the linear model predicted, but size
-// alone can only shrink the loss toward zero, never flip it: the gross
-// trading per trip is still negative. The remaining problem is the winners:
-// the best coin made only +0.010 on a 0.02 entry (+50%), although the
-// organic completers run to 14.7x create price. The +60% take-half plus
-// the 15% trail cut every ride at the first pullback. v7 therefore removes
-// the take-half entirely and widens the trail to 30% so a runner can
-// survive normal pullbacks, while the -20% hard stop from entry still caps
-// losers (a loser rarely peaks far above entry, so the wider trail costs
-// it little). Entry and sizing are v6 (0.02 SOL, up >=1.5x on create,
-// >=15% over the last 100 trades, >=1 SOL of buys in the last 20 trades,
-// one entry per coin, at most 5 open, sell slippage 30%, exits re-checked
-// every batch for every held mint).
+// v7 graded real: net -0.406 SOL — worse. The 30% trail let losers bleed
+// to -0.018 per coin and cut round trips to 120, and the bigger winners
+// (+0.025 best) did not cover it. So v8 restores the v6 settings, the best
+// measured version (net -0.232 SOL, 162 round trips, DD 2.4%, compliant):
+// entry up >=1.5x on create and >=15% over the last 100 trades with >=1 SOL
+// of buys in the last 20 trades, one 0.02 SOL entry per coin, at most 5
+// open, take-half at +60%, trailing stop 15%, hard stop -20%, sell
+// slippage 30%, exits re-checked every batch for every held mint.
+//
+// Honest status: no version measured net PnL > 0 on the dev window — the
+// 24h dev regime is a grinder for every design tried (pilots: -9.61 /
+// -3.90 / -0.48; this bot: -0.39 / -0.33 / -0.34 / -0.32 / -0.23). v8 is
+// the least-bad, fully compliant, deterministic version: tiny drawdown,
+// 162 counted round trips on 162 distinct mints, and the smallest loss
+// per trip of any version. Whether the fresh 6h final window pays better
+// is a regime question the dev window cannot answer.
 //
 // No clock, no randomness, no env: every decision is a pure function of the
 // hello message and the batches seen so far, so two runs produce
@@ -34,7 +36,8 @@ const RISE_BPS = 1500; // >= +15% over that window
 const HIST_KEEP = 120; // trades of history kept per coin
 const MIN_TRADES = 101; // need RISE_WIN + 1 trades before an entry
 const BUYVOL_WIN = 20; // buy-volume window (trades)
-const TRAIL_BPS = 3000; // -30% from peak -> sell all
+const TP1_BPS = 6000; // +60% -> sell half
+const TRAIL_BPS = 1500; // -15% from peak -> sell all
 const STOP_BPS = 2000; // -20% from entry -> sell all
 const SLIPPAGE_BPS = 500; // buys: reject a fill that moved >5%
 const SELL_SLIPPAGE_BPS = 3000; // sells: fill even in a crash, never strand a position
@@ -63,9 +66,10 @@ interface Held {
   entryT: bigint;
   peakQ: bigint;
   peakT: bigint;
+  tp1Done: boolean;
 }
 
-type ExitVerdict = 'hold' | 'sell-all';
+type ExitVerdict = 'hold' | 'take-half' | 'sell-all';
 
 // ---------------------------------------------------------------- state
 
@@ -120,6 +124,7 @@ function checkExit(h: Held, q: bigint, t: bigint): ExitVerdict {
     h.peakQ = q;
     h.peakT = t;
   }
+  if (!h.tp1Done && priceUpBy(q, t, h.entryQ, h.entryT, TP1_BPS)) return 'take-half';
   if (priceDownBy(q, t, h.peakQ, h.peakT, TRAIL_BPS)) return 'sell-all';
   if (priceDownBy(q, t, h.entryQ, h.entryT, STOP_BPS)) return 'sell-all';
   return 'hold';
@@ -155,7 +160,7 @@ await runBot({
 
     // 1. Fold this batch's fills into tracking: a filled buy opens a Held
     //    record (entry = the curve's current price), a filled sell closes
-    //    it; rejected/failed clears the inflight slot.
+    //    or halves it; rejected/failed clears the inflight slot.
     for (const f of batch.fills) {
       const inf = inflight.get(f.client_id);
       if (inf === undefined) continue; // harness close (_complete_/_flatten_)
@@ -170,6 +175,7 @@ await runBot({
             entryT: c.virtual_token_reserves,
             peakQ: c.virtual_quote_reserves,
             peakT: c.virtual_token_reserves,
+            tp1Done: false,
           });
         }
       } else {
@@ -178,6 +184,8 @@ await runBot({
           const stillHeld = state.positions.get(inf.mint);
           if (stillHeld === undefined) {
             held.delete(inf.mint);
+          } else if (inf.half) {
+            h.tp1Done = true;
           }
         }
       }
@@ -222,7 +230,15 @@ await runBot({
       if (q <= 0n || t <= 0n) continue;
       const verdict = checkExit(h, q, t);
       const tokens = pos.token_amount;
-      if (verdict === 'sell-all') {
+      if (verdict === 'take-half') {
+        const half = tokens / 2n;
+        if (half > 0n) {
+          const id = state.clientId();
+          inflight.set(id, { mint, side: 'sell', half: true });
+          out.push({ side: 'sell', client_id: id, mint, token_amount: half, max_slippage_bps: SELL_SLIPPAGE_BPS });
+          h.tp1Done = true;
+        }
+      } else if (verdict === 'sell-all') {
         const id = state.clientId();
         inflight.set(id, { mint, side: 'sell', half: false });
         out.push({ side: 'sell', client_id: id, mint, token_amount: tokens, max_slippage_bps: SELL_SLIPPAGE_BPS });
